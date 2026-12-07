@@ -303,7 +303,8 @@ window.LIB = (() => {
   // ---------- шар из цифр ----------
   // spec: { tex(p, lat, t) → [яркость 0..1, цвет], spin (рад/с), axis (наклон, рад), emissive, ring: {inner, outer, tilt, squash, color} }
   const RAMP_LOW = ['.', ':', '-', '+'];
-  function asciiSphere(ctx, cx, cy, r, t, spec, alpha = 1, seed = 1) {
+  // fx.assemble: 0..1 — шар собирается из цифр, слетающихся со всего экрана
+  function asciiSphere(ctx, cx, cy, r, t, spec, alpha = 1, seed = 1, fx = {}) {
     if (r <= 0.6 || alpha <= 0) return;
     if (r < 12) {  // слишком мелко для символов — светящаяся точка
       const [, col] = spec.tex([0, 0, 1], 0, t);
@@ -365,11 +366,19 @@ window.LIB = (() => {
           const fl = hash3(i, j, seed + 7) < 0.09 ? flickT : 0;
           ch = String(Math.floor(hash3(i + fl, j, seed) * 10 + h * 3) % 10);
         }
+        let qx = px, qy = py;
+        if (fx.assemble !== undefined && fx.assemble < 1) {
+          const local = clamp((fx.assemble - hash3(i, j, seed + 31) * 0.55) / 0.45);
+          if (local <= 0) continue;
+          const e = ease.out(local);
+          qx = lerp(cx + (hash3(i, j, seed + 37) - 0.5) * W * 1.8, px, e);
+          qy = lerp(cy + (hash3(i, j, seed + 41) - 0.5) * H * 1.3, py, e);
+        }
         const level = Math.min(5, Math.floor(I * 6));
         const key = col + '|' + level;
         let b = buckets.get(key);
         if (!b) { b = []; buckets.set(key, b); }
-        b.push(px, py, ch);
+        b.push(qx, qy, ch);
       }
     }
     ctx.save();
@@ -477,7 +486,271 @@ window.LIB = (() => {
     }
   }
 
+  // =====================================================================
+  //  ЭФФЕКТЫ: глубина, сборка, прицел, шкала, удар, глитч, гиперпрыжок, галактика
+  // =====================================================================
+
+  // Три слоя звёзд на разной глубине. cam.x / cam.y — сдвиг камеры (px), cam.zoom — приближение.
+  // warp 0..1 — звёзды вытягиваются в линии от центра (гиперпрыжок).
+  let starLayers = null;
+  function parallaxStars(ctx, t, cam = {}) {
+    const { x = 0, y = 0, zoom = 1, alpha = 1, warp = 0 } = cam;
+    if (!starLayers) {
+      starLayers = [0.15, 0.45, 1].map((depth, li) => ({
+        depth,
+        stars: Array.from({ length: [300, 150, 55][li] }, (_, k) => ({
+          x: hash3(k, li, 1) * W, y: hash3(k, li, 2) * H,
+          r: (0.5 + hash3(k, li, 3) * 1.3) * (0.6 + depth * 1.6),
+          tw: hash3(k, li, 4) * 6, warm: hash3(k, li, 5) < 0.25,
+        })),
+      }));
+    }
+    ctx.save();
+    for (const L of starLayers) {
+      const z = Math.pow(zoom, L.depth);
+      for (const s of L.stars) {
+        let sx = W / 2 + (s.x - W / 2) * z - x * L.depth;
+        let sy = H / 2 + (s.y - H / 2) * z - y * L.depth;
+        sx = ((sx % W) + W) % W; sy = ((sy % H) + H) % H;
+        const tw = 0.7 + 0.3 * Math.sin(t * 2 + s.tw);
+        const col = s.warm ? '255,220,170' : '200,235,255';
+        if (warp > 0.02) {
+          const dx = sx - W / 2, dy = sy - H / 2, d = Math.hypot(dx, dy) || 1;
+          const len = warp * (40 + d * 0.9) * L.depth;
+          ctx.strokeStyle = `rgba(${col},${alpha * Math.min(1, 0.35 + warp) * tw})`;
+          ctx.lineWidth = s.r * (0.8 + warp);
+          ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx - (dx / d) * len, sy - (dy / d) * len); ctx.stroke();
+        } else {
+          ctx.fillStyle = `rgba(${col},${alpha * tw * (0.35 + 0.65 * L.depth)})`;
+          ctx.beginPath(); ctx.arc(sx, sy, s.r, 0, Math.PI * 2); ctx.fill();
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  // Радиальные линии гиперпрыжка поверх кадра, k 0..1 — сила
+  function warpLines(ctx, t, k) {
+    if (k <= 0) return;
+    ctx.save();
+    ctx.lineCap = 'round';
+    for (let i = 0; i < 170; i++) {
+      const ang = hash3(i, 1, 9) * Math.PI * 2;
+      const ph = (hash3(i, 2, 9) + t * (0.8 + 2.2 * k)) % 1;
+      const d0 = 60 + ph * ph * H * 0.75;
+      const len = k * (60 + d0 * 0.55);
+      const c = Math.cos(ang), s = Math.sin(ang);
+      ctx.strokeStyle = hash3(i, 3, 9) < 0.3 ? `rgba(77,214,255,${0.7 * k})` : `rgba(235,255,245,${0.75 * k})`;
+      ctx.lineWidth = 1.5 + 3 * k * hash3(i, 4, 9);
+      ctx.beginPath();
+      ctx.moveTo(W / 2 + c * d0, H / 2 + s * d0);
+      ctx.lineTo(W / 2 + c * (d0 + len), H / 2 + s * (d0 + len));
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // Спиральная галактика из цифр
+  function digitGalaxy(ctx, cx, cy, R, t, o = {}) {
+    const { tilt = 0.5, rot = t * 0.04, angle = -0.35, alpha = 1, arms = 4, n = 3200, seed = 5, assemble } = o;
+    if (alpha <= 0 || R < 2) return;
+    // ядро
+    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, R * 0.35);
+    g.addColorStop(0, `rgba(255,235,180,${0.55 * alpha})`);
+    g.addColorStop(1, 'rgba(255,200,120,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.ellipse(cx, cy, R * 0.35, R * 0.35 * Math.max(tilt, 0.5), angle, 0, Math.PI * 2); ctx.fill();
+    const size = clamp(R / 48, 6, 18);
+    const buckets = new Map();
+    const ca = Math.cos(angle), sa = Math.sin(angle);
+    for (let k = 0; k < n; k++) {
+      const h1 = hash3(k, seed, 1), h2 = hash3(k, seed, 2), h3 = hash3(k, seed, 3);
+      let dist, ang;
+      if (k < n * 0.2) { dist = h1 * h1 * 0.25; ang = h2 * Math.PI * 2; }
+      else {
+        dist = 0.12 + Math.pow(h1, 0.8) * 0.88;
+        ang = (k % arms) * (Math.PI * 2 / arms) + dist * 5.2 + (h2 - 0.5) * (0.9 - dist * 0.5);
+      }
+      ang += rot;
+      const lx = Math.cos(ang) * dist * R, ly = Math.sin(ang) * dist * R * tilt;
+      let px = cx + lx * ca - ly * sa, py = cy + lx * sa + ly * ca;
+      if (assemble !== undefined && assemble < 1) {
+        const loc = clamp((assemble - h3 * 0.5) / 0.5);
+        if (loc <= 0) continue;
+        const e = ease.out(loc);
+        px = lerp(cx + (hash3(k, seed, 7) - 0.5) * W * 2, px, e);
+        py = lerp(cy + (hash3(k, seed, 8) - 0.5) * H * 1.4, py, e);
+      }
+      if (px < -20 || px > W + 20 || py < -20 || py > H + 20) continue;
+      const b = Math.pow(1 - dist, 1.3) * 0.75 + 0.25;
+      const col = dist < 0.25 ? '#FFE9B0' : h3 < 0.06 ? '#FF8AD0' : h3 < 0.5 ? '#9FD8FF' : '#E8F4FF';
+      const lv = Math.min(4, Math.floor(b * 5));
+      const key = col + '|' + lv;
+      let arr = buckets.get(key); if (!arr) { arr = []; buckets.set(key, arr); }
+      arr.push(px, py, String(Math.floor(hash3(k, seed, 4) * 10)));
+    }
+    ctx.save();
+    ctx.font = `700 ${size}px ${MONO}`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    for (const [key, arr] of buckets) {
+      const [col, lv] = key.split('|');
+      ctx.fillStyle = col;
+      ctx.globalAlpha = alpha * (0.25 + 0.75 * ((+lv + 1) / 5));
+      for (let i = 0; i < arr.length; i += 3) ctx.fillText(arr[i + 2], arr[i], arr[i + 1]);
+    }
+    ctx.restore();
+  }
+
+  // Метка «ТЫ ЗДЕСЬ»: пульсирующее кольцо и выноска с подписью
+  function youAreHere(ctx, x, y, t, start, o = {}) {
+    const { label = 'ТЫ ЗДЕСЬ', color = D.amber, dx = 120, dy = -170, alpha = 1 } = o;
+    const a = prog(t, start, 0.3) * alpha;
+    if (a <= 0) return;
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.strokeStyle = color; ctx.fillStyle = color;
+    ctx.shadowColor = color; ctx.shadowBlur = 12;
+    ctx.lineWidth = 3;
+    const pulse = (t * 1.4) % 1;
+    ctx.beginPath(); ctx.arc(x, y, 6, 0, Math.PI * 2); ctx.fill();
+    ctx.globalAlpha = a * (1 - pulse);
+    ctx.beginPath(); ctx.arc(x, y, 10 + pulse * 40, 0, Math.PI * 2); ctx.stroke();
+    ctx.globalAlpha = a;
+    const k = ease.out(prog(t, start + 0.1, 0.35));
+    ctx.beginPath(); ctx.moveTo(x, y);
+    ctx.lineTo(x + dx * 0.4 * k, y + dy * k); ctx.lineTo(x + dx * k, y + dy * k); ctx.stroke();
+    ctx.restore();
+    typeText(ctx, label, x + dx + 14, y + dy, t, start + 0.4, { size: 40, color, glowColor: color, align: 'left', cps: 30, alpha: a, cursorUntil: start + 1.4 });
+  }
+
+  // Рамка-прицел вокруг объекта + строки данных над ней
+  function hudTarget(ctx, cx, cy, r, t, start, lines = [], o = {}) {
+    const { color = D.green, end = Infinity } = o;
+    const a = prog(t, start, 0.15) * (1 - prog(t, end - 0.25, 0.25));
+    if (a <= 0) return;
+    const k = ease.out(prog(t, start, 0.55));
+    const half = lerp(r * 2.4, r * 1.18, k);
+    const cl = half * 0.22;
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.strokeStyle = color; ctx.lineWidth = 4;
+    ctx.shadowColor = color; ctx.shadowBlur = 14;
+    for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+      const x0 = cx + sx * half, y0 = cy + sy * half;
+      ctx.beginPath(); ctx.moveTo(x0 - sx * cl, y0); ctx.lineTo(x0, y0); ctx.lineTo(x0, y0 - sy * cl); ctx.stroke();
+    }
+    // вращающаяся пунктирная орбита-сканер
+    ctx.lineWidth = 2; ctx.globalAlpha = a * 0.6;
+    ctx.setLineDash([14, 18]); ctx.lineDashOffset = -t * 60;
+    ctx.beginPath(); ctx.arc(cx, cy, half * 0.98, 0, Math.PI * 2); ctx.stroke();
+    ctx.setLineDash([]);
+    // перекрестие
+    ctx.globalAlpha = a;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      ctx.beginPath(); ctx.moveTo(cx + dx * half * 1.04, cy + dy * half * 1.04); ctx.lineTo(cx + dx * half * 1.16, cy + dy * half * 1.16); ctx.stroke();
+    }
+    ctx.restore();
+    let ts = start + 0.5;
+    lines.forEach((ln, i) => {
+      const y = cy - half - 40 - (lines.length - 1 - i) * 46;
+      ts = typeText(ctx, ln, cx - half, y, t, ts, { size: 34, weight: 700, color: i === 0 ? color : D.text, align: 'left', cps: 48, alpha: a, cursor: i === lines.length - 1, cursorUntil: end }) + 0.05;
+    });
+  }
+
+  // Шкала масштаба: «|——|——|… 1 деление = …»
+  function scaleBar(ctx, label, t, o = {}) {
+    const { y = H * 0.82, alpha = 1, color = D.green, flashAt = -1 } = o;
+    if (alpha <= 0) return;
+    const w = 560, x0 = W / 2 - w / 2, n = 5;
+    const fl = flashAt >= 0 ? 1 - prog(t, flashAt, 0.5) : 0;
+    ctx.save();
+    ctx.globalAlpha = alpha * 0.72;
+    ctx.fillStyle = D.bg;
+    roundRect(ctx, x0 - 40, y - 88, w + 80, 120, 16); ctx.fill();
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = color; ctx.lineWidth = 3;
+    ctx.shadowColor = color; ctx.shadowBlur = 8 + fl * 20;
+    ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(x0 + w, y);
+    for (let i = 0; i <= n; i++) { const x = x0 + (w * i) / n; ctx.moveTo(x, y - (i % n === 0 ? 18 : 10)); ctx.lineTo(x, y + (i % n === 0 ? 18 : 10)); }
+    ctx.stroke();
+    ctx.restore();
+    typeText(ctx, label, W / 2, y - 48, t, -99, { size: 32 + fl * 6, color: fl > 0.05 ? D.amber : color, alpha, cursor: false });
+  }
+
+  // Ударное число: влетает гигантским, с отскоком и дрожанием
+  function punchText(ctx, str, x, y, t, start, o = {}) {
+    const { size = 210, color = D.amber, end = Infinity, sub = null } = o;
+    const a = prog(t, start, 0.06) * (1 - prog(t, end - 0.25, 0.25));
+    if (a <= 0) return;
+    const k = prog(t, start, 0.5);
+    const s = lerp(2.6, 1, ease.back(k));
+    const jit = (1 - k) * 14;
+    ctx.save();
+    ctx.translate(x + (hash3(LIB.frame, 1, 3) - 0.5) * jit, y + (hash3(LIB.frame, 2, 3) - 0.5) * jit);
+    ctx.scale(s, s);
+    ctx.globalAlpha = a;
+    ctx.font = `700 ${size}px ${MONO}`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = size * 0.09; ctx.strokeStyle = 'rgba(0,0,0,0.85)';
+    ctx.strokeText(str, 0, 0);
+    ctx.shadowColor = color; ctx.shadowBlur = size * 0.3;
+    ctx.fillStyle = color;
+    ctx.fillText(str, 0, 0);
+    ctx.restore();
+    if (sub) typeText(ctx, sub, x, y + size * 0.72, t, start + 0.35, { size: 44, color: D.text, glowColor: D.green, cps: 40, alpha: a, cursor: false });
+  }
+
+  // Тряска камеры: возвращает смещение {x, y} — применяй ctx.translate до рисования сцены
+  function shake(t, start, dur = 0.5, amp = 22) {
+    const k = prog(t, start, dur);
+    if (t < start || k >= 1) return { x: 0, y: 0 };
+    const f = Math.pow(1 - k, 2) * amp;
+    return { x: (noise3(t * 45, 1, 0) - 0.5) * 2 * f, y: (noise3(t * 45, 2, 0) - 0.5) * 2 * f };
+  }
+
+  // Вспышка поверх кадра
+  function flash(ctx, t, start, dur = 0.4, color = '255,255,255') {
+    if (t < start) return;
+    const a = Math.pow(1 - prog(t, start, dur), 2);
+    if (a <= 0) return;
+    ctx.fillStyle = `rgba(${color},${a})`;
+    ctx.fillRect(-50, -50, W + 100, H + 100);
+  }
+
+  // Глитч: расслоение по цветам (RGB) и сдвинутые полосы. Вызывать в конце кадра.
+  function glitchFx(ctx, t, start, dur = 0.45, amp = 1) {
+    const k = prog(t, start, dur);
+    if (t < start || k >= 1) return;
+    const s = (1 - k) * amp;
+    const cw = ctx.canvas.width, ch = ctx.canvas.height;
+    const src = layer('glitchSrc'); src.x.setTransform(1, 0, 0, 1, 0, 0); src.x.drawImage(ctx.canvas, 0, 0);
+    const chans = [['glitchR', '#FF0000'], ['glitchG', '#00FF00'], ['glitchB', '#0000FF']].map(([name, col]) => {
+      const L = layer(name); L.x.setTransform(1, 0, 0, 1, 0, 0);
+      L.x.drawImage(src.c, 0, 0);
+      L.x.globalCompositeOperation = 'multiply'; L.x.fillStyle = col; L.x.fillRect(0, 0, cw, ch);
+      L.x.globalCompositeOperation = 'source-over';
+      return L.c;
+    });
+    const d = 16 * s * S;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cw, ch);
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.drawImage(chans[0], -d, 0); ctx.drawImage(chans[1], 0, d * 0.3); ctx.drawImage(chans[2], d, 0);
+    ctx.globalCompositeOperation = 'source-over';
+    const fr = Math.floor(t * 30);
+    for (let i = 0; i < 9; i++) {
+      if (hash3(i, fr, 77) < 0.45) continue;
+      const y = hash3(i, fr, 78) * ch, h = (0.008 + hash3(i, fr, 79) * 0.05) * ch;
+      const dx = (hash3(i, fr, 80) - 0.5) * 160 * s * S;
+      ctx.drawImage(src.c, 0, y, cw, h, dx, y, cw, h);
+    }
+    ctx.restore();
+  }
+
   return {
+    parallaxStars, warpLines, digitGalaxy, youAreHere, hudTarget, scaleBar, punchText, shake, flash, glitchFx,
     W, H, C, FONT, clamp, lerp, prog, ease, fadeInOut, num, background, text, pill, roundRect, hook, cta, progressBar,
     setScale, frame: 0, MONO, D, hash3, noise3, fbm, layer, glow, digitalBg, crt, asciiSphere, typeText, termBox, countUp,
     hookDigital, ctaDigital, segBar,
