@@ -26,9 +26,10 @@ node engine/render.mjs scenes/scale-01-planets.js
 
 ```
 engine/render.mjs   рендер: сцена → кадры → MP4
-engine/lib.js       стиль канала: цвета, шрифт, анимации, заголовок, призыв, прогресс-бар
+engine/lib.js       стиль канала: цвета, шрифты, анимации, цифровой стиль (шары из цифр, печать, отсчёт)
+engine/sfx.mjs      звуки, сгенерированные кодом
 scenes/             один файл = один ролик
-assets/fonts/       Montserrat (лицензия OFL)
+assets/fonts/       Montserrat (OFL), DejaVu Sans Mono
 out/                готовые видео (не в git)
 ```
 
@@ -36,4 +37,5 @@ out/                готовые видео (не в git)
 
 | № | Тема | Файл |
 |---|------|------|
-| 1 | Масштабы: размеры планет | `scenes/scale-01-planets.js` |
+| 1 | Масштабы: размеры планет (цифровой стиль, со звуком) | `scenes/scale-01-planets-digital.js` |
+| 1 | Масштабы: размеры планет (базовый стиль) | `scenes/scale-01-planets.js` |
